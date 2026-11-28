@@ -67,6 +67,16 @@ Create a `.env` file with `GROQ_API_KEY` and `GEMINI_API_KEY`, and place the rep
 
 Every push runs ruff and the pytest suite through GitHub Actions.
 
+## Token accounting and budgets
+
+Every LLM call made through the copilot is recorded in a local ledger, and each question runs under a token budget.
+
+- **Ledger (`llm/ledger.py`, `llm/capture.py`):** one JSON line per question with the provider, model, prompt tokens and completion tokens. Usage is read from LlamaIndex instrumentation events and the provider's own usage fields (OpenAI-style, Groq and Gemini, including Gemini thinking tokens). A rough length-based estimate is used only if a provider reports nothing. Totals by model are available at `GET /usage`.
+- **Budget (`llm/budget.py`):** each question has a token cap (`MAX_TOKENS_PER_QUESTION`, default 30,000). If the cap is passed, the agent run is cancelled and the API returns HTTP 429. A budget error does not fall back to the other provider.
+- **Measured:** a typical question ("Telstra total income FY2026") used about 4,300 tokens across 3 LLM calls (about 3,970 prompt and 330 completion).
+- **Limit:** the cap is checked between agent steps, so it is a soft cap. With the cap set to 1,000, one question still used about 3,800 tokens before it was stopped. It protects against runaway tool loops, not against a single large call. A tighter version would estimate each call's size before sending it.
+- **Tested:** unit tests cover the ledger and budget logic and run in CI. The live counting and cancellation were checked by hand against Groq. Gemini was tested for connectivity only, not for token counting.
+
 ## Roadmap
 
 1. Docker image build and publish to GitHub Container Registry
