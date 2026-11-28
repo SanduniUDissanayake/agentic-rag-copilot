@@ -5,6 +5,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 import core
+from llm.budget import BudgetExceeded
 
 
 @asynccontextmanager
@@ -56,5 +57,13 @@ async def query(req: QueryRequest):
         raise HTTPException(status_code=400, detail="Question must not be empty")
     try:
         return await core.answer(req.question, req.provider)
+    except BudgetExceeded as e:
+        raise HTTPException(status_code=429, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.get("/usage")
+def usage():
+    from llm.ledger import summarize
+    return summarize()

@@ -10,6 +10,11 @@ from llama_index.llms.google_genai import GoogleGenAI
 from llama_index.llms.groq import Groq as GroqLLM
 
 from tools import calculate
+import uuid
+
+from llm.budget import Budget, BudgetExceeded, estimate_tokens
+from llm.capture import track
+from llm.ledger import record
 from llama_index.core.vector_stores import MetadataFilter, MetadataFilters
 
 COMPANY_FILES = {
@@ -20,6 +25,8 @@ COMPANY_FILES = {
 }
 
 load_dotenv()
+MAX_TOKENS_PER_QUESTION = int(os.getenv("MAX_TOKENS_PER_QUESTION", "30000"))
+MODELS = {"Groq": "openai/gpt-oss-120b", "Gemini": "gemini-3.6-flash"}
 _index = None
 
 
@@ -35,8 +42,8 @@ def get_index():
 
 def get_llm(provider: str):
     if provider == "Groq":
-        return GroqLLM(model="openai/gpt-oss-120b", api_key=os.getenv("GROQ_API_KEY"))
-    return GoogleGenAI(model="gemini-3.6-flash", api_key=os.getenv("GEMINI_API_KEY"))
+        return GroqLLM(model=MODELS["Groq"], api_key=os.getenv("GROQ_API_KEY"))
+    return GoogleGenAI(model=MODELS["Gemini"], api_key=os.getenv("GEMINI_API_KEY"))
 
 
 def build_agent(provider: str):
@@ -76,15 +83,27 @@ def build_agent(provider: str):
     )
 
 
-async def run_agent(agent, question: str):
+async def run_agent(agent, question: str, counter=None, budget=None):
     calls = []
-    handler = agent.run(question)
-    async for event in handler.stream_events():
-        if hasattr(event, "tool_name"):
-            entry = {"name": event.tool_name, "args": str(getattr(event, "tool_kwargs", ""))}
-            if entry not in calls:
-                calls.append(entry)
-    response = await handler
+    run = agent.run(question)
+    try:
+        async for event in run.stream_events():
+            if hasattr(event, "tool_name"):
+                entry = {"name": event.tool_name, "args": str(getattr(event, "tool_kwargs", ""))}
+                if entry not in calls:
+                    calls.append(entry)
+            if counter is not None and budget is not None:
+                budget.used = counter["prompt"] + counter["completion"]
+                budget.check()
+        response = await run
+    except BudgetExceeded:
+        try:
+            result = run.cancel_run()
+            if hasattr(result, "__await__"):
+                await result
+        except Exception:
+            pass
+        raise
     return str(response), calls
 
 
@@ -103,16 +122,32 @@ def get_sources(question: str, k: int = 3):
 async def answer(question: str, preferred: str = "Groq") -> dict:
     order = ["Groq", "Gemini"] if preferred == "Groq" else ["Gemini", "Groq"]
     errors = []
+    run_id = uuid.uuid4().hex[:8]
     for provider in order:
-        try:
-            text, calls = await run_agent(build_agent(provider), question)
-            return {
-                "answer": text,
-                "provider": provider,
-                "fallback_used": provider != order[0],
-                "tool_calls": calls,
-                "sources": get_sources(question),
-            }
-        except Exception as e:
-            errors.append(f"{provider}: {str(e)[:200]}")
+        budget = Budget(MAX_TOKENS_PER_QUESTION, name=f"question {run_id}")
+        with track() as counter:
+            try:
+                agent = build_agent(provider)
+                text, calls = await run_agent(agent, question, counter, budget)
+                prompt_t = counter["prompt"]
+                completion_t = counter["completion"]
+                if prompt_t + completion_t == 0:
+                    # Counter saw nothing: fall back to a rough estimate.
+                    prompt_t = estimate_tokens(question)
+                    completion_t = estimate_tokens(text)
+                record("copilot", provider, MODELS[provider], prompt_t,
+                       completion_t, run_id=run_id)
+                return {
+                    "answer": text,
+                    "provider": provider,
+                    "fallback_used": provider != order[0],
+                    "tool_calls": calls,
+                    "sources": get_sources(question),
+                }
+            except BudgetExceeded:
+                record("copilot", provider, MODELS[provider],
+                       counter["prompt"], counter["completion"], run_id=run_id)
+                raise
+            except Exception as e:
+                errors.append(f"{provider}: {str(e)[:200]}")
     raise RuntimeError("All providers failed. " + " | ".join(errors))
