@@ -1,7 +1,10 @@
+import json
+from datetime import datetime, timezone
+
 import pytest
 
 from llm.budget import Budget, BudgetExceeded, estimate_tokens
-from llm.ledger import record, summarize
+from llm.ledger import record, summarize, tokens_today
 
 
 def test_budget_allows_within_cap():
@@ -39,3 +42,33 @@ def test_ledger_records_and_summarizes(tmp_path):
 
 def test_summarize_missing_file(tmp_path):
     assert summarize(tmp_path / "none.jsonl") == {}
+
+
+def _utc(*args):
+    return datetime(*args, tzinfo=timezone.utc).timestamp()
+
+
+def _write_entries(path, entries):
+    lines = [json.dumps({"ts": ts, "total_tokens": n}) for ts, n in entries]
+    path.write_text("\n".join(lines) + "\n\n", encoding="utf-8")
+
+
+def test_tokens_today_missing_file(tmp_path):
+    assert tokens_today(tmp_path / "none.jsonl") == 0
+
+
+def test_tokens_today_counts_only_current_utc_day(tmp_path):
+    p = tmp_path / "usage.jsonl"
+    now = _utc(2026, 11, 30, 12, 0)
+    _write_entries(p, [
+        (_utc(2026, 11, 29, 23, 59, 59), 1000),  # yesterday: ignored
+        (_utc(2026, 11, 30, 0, 0, 0), 300),      # start of today
+        (_utc(2026, 11, 30, 11, 30), 200),       # today
+    ])
+    assert tokens_today(p, now=now) == 500
+
+
+def test_tokens_today_ignores_yesterday_only(tmp_path):
+    p = tmp_path / "usage.jsonl"
+    _write_entries(p, [(_utc(2026, 11, 29, 10, 0), 4000)])
+    assert tokens_today(p, now=_utc(2026, 11, 30, 9, 0)) == 0

@@ -3,6 +3,7 @@ import json
 import threading
 import time
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_PATH = Path("ledger") / "usage.jsonl"
@@ -50,3 +51,23 @@ def summarize(path=DEFAULT_PATH):
         t["completion_tokens"] += e["completion_tokens"]
         t["total_tokens"] += e["total_tokens"]
     return dict(totals)
+
+
+def tokens_today(path=DEFAULT_PATH, now=None):
+    """Sum total_tokens of entries logged on the current UTC day.
+
+    `now` is an optional Unix timestamp (for tests); defaults to time.time().
+    """
+    path = Path(path)
+    if not path.exists():
+        return 0
+    now = time.time() if now is None else now
+    today = datetime.fromtimestamp(now, tz=timezone.utc).date()
+    total = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        e = json.loads(line)
+        if datetime.fromtimestamp(e["ts"], tz=timezone.utc).date() == today:
+            total += e["total_tokens"]
+    return total

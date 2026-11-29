@@ -14,7 +14,7 @@ import uuid
 
 from llm.budget import Budget, BudgetExceeded, estimate_tokens
 from llm.capture import track
-from llm.ledger import record
+from llm.ledger import record, tokens_today
 from llama_index.core.vector_stores import MetadataFilter, MetadataFilters
 
 COMPANY_FILES = {
@@ -26,6 +26,7 @@ COMPANY_FILES = {
 
 load_dotenv()
 MAX_TOKENS_PER_QUESTION = int(os.getenv("MAX_TOKENS_PER_QUESTION", "30000"))
+DAILY_TOKEN_LIMIT = int(os.getenv("DAILY_TOKEN_LIMIT", "0"))  # 0 = disabled
 MODELS = {"Groq": "openai/gpt-oss-120b", "Gemini": "gemini-3.6-flash"}
 _index = None
 
@@ -120,6 +121,8 @@ def get_sources(question: str, k: int = 3):
 
 
 async def answer(question: str, preferred: str = "Groq") -> dict:
+    if DAILY_TOKEN_LIMIT > 0 and tokens_today() >= DAILY_TOKEN_LIMIT:
+        raise BudgetExceeded("Daily demo token limit reached. Please try again tomorrow.")
     order = ["Groq", "Gemini"] if preferred == "Groq" else ["Gemini", "Groq"]
     errors = []
     run_id = uuid.uuid4().hex[:8]

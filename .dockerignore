@@ -1,0 +1,10 @@
+venv/
+.env
+data/
+ledger/
+eval/
+tests/
+.git/
+__pycache__/
+*.pyc
+.github/
