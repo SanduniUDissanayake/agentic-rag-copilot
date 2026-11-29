@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 from llama_index.core import StorageContext, load_index_from_storage
 from llama_index.core.agent.workflow import FunctionAgent
 from llama_index.core.tools import FunctionTool, QueryEngineTool
+from google.genai import types as genai_types
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.llms.google_genai import GoogleGenAI
 from llama_index.llms.groq import Groq as GroqLLM
@@ -28,6 +29,7 @@ load_dotenv()
 MAX_TOKENS_PER_QUESTION = int(os.getenv("MAX_TOKENS_PER_QUESTION", "30000"))
 DAILY_TOKEN_LIMIT = int(os.getenv("DAILY_TOKEN_LIMIT", "0"))  # 0 = disabled
 MODELS = {"Groq": "openai/gpt-oss-120b", "Gemini": "gemini-3.6-flash"}
+LLM_TIMEOUT_S = 45
 _index = None
 
 
@@ -43,8 +45,21 @@ def get_index():
 
 def get_llm(provider: str):
     if provider == "Groq":
-        return GroqLLM(model=MODELS["Groq"], api_key=os.getenv("GROQ_API_KEY"))
-    return GoogleGenAI(model=MODELS["Gemini"], api_key=os.getenv("GEMINI_API_KEY"))
+        # OpenAI-client semantics: timeout in seconds, max_retries = retries only.
+        return GroqLLM(
+            model=MODELS["Groq"],
+            api_key=os.getenv("GROQ_API_KEY"),
+            timeout=float(LLM_TIMEOUT_S),
+            max_retries=1,
+        )
+    # google-genai HttpOptions.timeout is in milliseconds; llama-index's Gemini
+    # max_retries is total attempts (tenacity stop_after_attempt), so 2 = 1 retry.
+    return GoogleGenAI(
+        model=MODELS["Gemini"],
+        api_key=os.getenv("GEMINI_API_KEY"),
+        http_options=genai_types.HttpOptions(timeout=LLM_TIMEOUT_S * 1000),
+        max_retries=2,
+    )
 
 
 def build_agent(provider: str):
@@ -128,6 +143,7 @@ async def answer(question: str, preferred: str = "Groq") -> dict:
     run_id = uuid.uuid4().hex[:8]
     for provider in order:
         budget = Budget(MAX_TOKENS_PER_QUESTION, name=f"question {run_id}")
+        print(f"[copilot] {run_id} trying {provider}", flush=True)
         with track() as counter:
             try:
                 agent = build_agent(provider)
@@ -147,10 +163,13 @@ async def answer(question: str, preferred: str = "Groq") -> dict:
                     "tool_calls": calls,
                     "sources": get_sources(question),
                 }
-            except BudgetExceeded:
+            except BudgetExceeded as e:
+                print(f"[copilot] {run_id} {provider} budget exceeded: {e}", flush=True)
                 record("copilot", provider, MODELS[provider],
                        counter["prompt"], counter["completion"], run_id=run_id)
                 raise
             except Exception as e:
+                print(f"[copilot] {run_id} {provider} failed: "
+                      f"{type(e).__name__}: {str(e)[:300]}", flush=True)
                 errors.append(f"{provider}: {str(e)[:200]}")
     raise RuntimeError("All providers failed. " + " | ".join(errors))
