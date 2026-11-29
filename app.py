@@ -52,7 +52,8 @@ for item in st.session_state.history:
         with st.expander("Source passages retrieved"):
             for s in r["sources"]:
                 st.markdown(f"**{s['file']}** (similarity {s['score']:.2f})")
-                st.write(esc(s["text"]))
+                # Plain text, not Markdown: a lone "-" line would make a heading.
+                st.text(" ".join(s["text"].split()))
 
 question = st.chat_input("Ask about the annual reports...") or clicked
 if question:
