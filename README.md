@@ -19,11 +19,17 @@ The knowledge base is four 2026 annual reports (BHP, Commonwealth Bank, Telstra 
 ## How it works
 
 ```
-Streamlit UI  ->  FastAPI service  ->  Agent (LlamaIndex)
-                                          |-- document_search tool -> vector index, all four reports (top 5)
-                                          |-- company_search tool  -> one report: top 5 + its cover page
-                                          |-- calculator tool      -> safe arithmetic evaluator
-                                          '-- LLM: Groq, Gemini or Hugging Face, with failover (see Providers)
+Streamlit UI (app.py)
+      |
+      v
+FastAPI service (api.py)
+      |
+      v
+Agent (LlamaIndex FunctionAgent, core.py)
+  |-- document_search: all four reports, top 5 passages
+  |-- company_search:  one report, top 5 passages + its cover page
+  |-- calculator:      safe arithmetic evaluator (tools.py)
+  '-- LLM: Groq, Gemini or Hugging Face, with failover (see Providers)
 ```
 
 1. **Ingestion:** each PDF is read page by page with PyMuPDF and stored as one document per page, with the file name, company and page number in its metadata. Pages are split into chunks and embedded locally with BAAI/bge-small-en-v1.5 (GPU when available). The index is stored on disk.
@@ -54,7 +60,9 @@ Python, LlamaIndex, FastAPI, Streamlit, PyMuPDF, Hugging Face sentence embedding
 
 ## Evaluation
 
-Scored with RAGAS on a hand-written set of 4 questions with reference answers.
+Scored with RAGAS on a hand-written set of 4 questions with reference answers (`eval/testset.py`).
+
+What `evaluate.py` runs: each question goes through a plain LlamaIndex query engine over the index (top 5 passages), not through the agent, so `company_search`, the cover-page rule and the calculator are not exercised. Groq (openai/gpt-oss-120b) writes the answers and is also the RAGAS judge for faithfulness, answer relevancy and context precision; the local bge-small embeddings are used for answer relevancy. As written, the script loads the embedding model on CUDA and overwrites `eval/results.md`.
 
 | Metric | Result | Runs |
 |---|---|---|
@@ -77,7 +85,8 @@ These numbers come from a small sample and should be read as a smoke test, not a
 
 - Answers are independent: the agent has no memory of earlier questions, so follow-ups need to repeat the context.
 - Company-detail questions such as the ABN are reliable because `company_search` always includes the report's cover page, not because similarity search finds the cover on its own.
-- Comparison questions across all four companies use far more tokens (about 25,000 in) than single-company questions (about 4,000 to 6,000), so the demo's daily limit covers fewer of them.
+- Comparison questions across all four companies use far more tokens (about 25,500 prompt tokens) than single-company questions (about 3,500 to 6,000), so the demo's daily limit covers fewer of them.
+- The daily token counter is the ledger file `ledger/usage.jsonl` inside the container. The Space has no persistent storage configured, so a Space restart resets the counter (and the `/usage` totals).
 - Figures come from retrieved report text and should be checked against the source report. Retrieval can return a nearby but wrong passage, which is why the UI shows the agent's steps and source passages.
 - The "Sources" panel runs a separate retrieval for the same question, so it shows relevant context but not necessarily the exact passages the agent used.
 - The evaluation set is small (4 questions), so the RAGAS results are a smoke test, not a benchmark.
@@ -86,14 +95,60 @@ These numbers come from a small sample and should be read as a smoke test, not a
 
 ## Run locally
 
+1. Create and activate a virtual environment:
+   ```
+   python -m venv venv
+   venv\Scripts\activate          # Windows
+   source venv/bin/activate       # macOS / Linux
+   ```
+2. Install the dependencies:
+   ```
+   pip install -r requirements.txt
+   ```
+3. Put the reports in a `data/` folder. They are the companies' public 2026 annual reports, saved under these exact file names (the company search and the manifest look them up by name):
+   - `260818_bhpannualreport2026.pdf`
+   - `CBA-2026-Annual-Report.pdf`
+   - `telstra-financial-results-and-annual-report-for-the-year-ended-30-jun-2026.pdf`
+   - `woolworths-2026-annual-report.pdf`
+4. Create a `.env` file with the API key for each provider you want to use (`GROQ_API_KEY`, `GEMINI_API_KEY`, `HF_TOKEN`). Optional: `PROVIDERS`, `HF_MODEL`, `MAX_TOKENS_PER_QUESTION`, `DAILY_TOKEN_LIMIT`.
+5. Build the index (one document per page, written to `storage/`):
+   ```
+   python ingest.py
+   ```
+6. Build the report list for the Knowledge base panel (`storage/documents.json`, read by `GET /documents`):
+   ```
+   python make_manifest.py
+   ```
+7. Start the API:
+   ```
+   uvicorn api:app --port 8001
+   ```
+8. In a second terminal, start the UI:
+   ```
+   streamlit run app.py
+   ```
+9. Run the tests and the linter:
+   ```
+   pip install pytest ruff
+   pytest
+   ruff check . --select E9,F63,F7,F82
+   ```
+
+## Run with Docker
+
+The image runs both services: `start.sh` starts the API on port 8001 inside the container, waits for `/health`, then starts Streamlit on port 7860. The index is not built in the image: the prebuilt `storage/` folder (including `documents.json`) is copied in, so run steps 5 and 6 above first. The embedding model is downloaded at build time.
+
 ```
-pip install -r requirements.txt
-python ingest.py
-uvicorn api:app --port 8001
-streamlit run app.py
+docker build -t annual-report-copilot .
+docker run -p 7860:7860 \
+  -e HF_TOKEN=... -e GEMINI_API_KEY=... \
+  -e PROVIDERS=HuggingFace,Gemini \
+  annual-report-copilot
 ```
 
-Create a `.env` file with the API keys for the providers you want to use (`GROQ_API_KEY`, `GEMINI_API_KEY`, `HF_TOKEN`), optionally set `PROVIDERS`, and place the report PDFs in a `data/` folder.
+(The line breaks use bash syntax; in PowerShell use a backtick instead of `\`.)
+
+Open http://localhost:7860. Pass the key for each provider listed in `PROVIDERS` (`GROQ_API_KEY`, `GEMINI_API_KEY`, `HF_TOKEN`); `.env` is not copied into the image. Add `-p 8001:8001` to reach the API directly.
 
 ## CI
 
@@ -105,12 +160,15 @@ Every LLM call made through the copilot is recorded in a local ledger, and each 
 
 - **Ledger (`llm/ledger.py`, `llm/capture.py`):** one JSON line per question with the provider, model, prompt tokens and completion tokens. Usage is read from LlamaIndex instrumentation events and the provider's own usage fields (OpenAI-style, Groq and Gemini, including Gemini thinking tokens). A rough length-based estimate is used only if a provider reports nothing. Totals by model are available at `GET /usage`.
 - **Budget (`llm/budget.py`):** each question has a token cap (`MAX_TOKENS_PER_QUESTION`, default 30,000). If the cap is passed, the agent run is cancelled and the API returns HTTP 429. A budget error does not fall back to the other provider.
-- **Measured:** a typical question ("Telstra total income FY2026") used about 4,300 tokens across 3 LLM calls (about 3,970 prompt and 330 completion).
+- **Daily limit:** `DAILY_TOKEN_LIMIT` (0 = off) caps the total for the current UTC day. Once the ledger reaches it, new questions get HTTP 429 before any LLM call. The UI shows progress from `GET /usage/today`.
+- **Measured (Hugging Face provider, current index):** single-company questions use about 3,500 to 6,000 prompt tokens and 250 to 600 completion tokens. One four-company comparison used about 25,500 prompt tokens.
 - **Limit:** the cap is checked between agent steps, so it is a soft cap. With the cap set to 1,000, one question still used about 3,800 tokens before it was stopped. It protects against runaway tool loops, not against a single large call. A tighter version would estimate each call's size before sending it.
-- **Tested:** unit tests cover the ledger and budget logic and run in CI. The live counting and cancellation were checked by hand against Groq. Gemini was tested for connectivity only, not for token counting.
+- **Tested:** unit tests cover the ledger and budget logic and run in CI. Live counting and cancellation were checked by hand against Groq, and token counting was also confirmed on the live Hugging Face Space (usage bar and ledger). Gemini token counting is still only lightly tested.
 
 ## Roadmap
 
 1. Docker image publish to GitHub Container Registry
 2. A self-hosted AWS EC2 instance
 3. Larger evaluation set, cross-company retrieval and reranking
+
+License: MIT

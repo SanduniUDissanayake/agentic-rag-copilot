@@ -1,0 +1,133 @@
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git a/README.md b/README.md[m
+[1mindex ec91eea..61e0cab 100644[m
+[1m--- a/README.md[m
+[1m+++ b/README.md[m
+[36m@@ -19,11 +19,17 @@[m [mThe knowledge base is four 2026 annual reports (BHP, Commonwealth Bank, Telstra[m
+ ## How it works[m
+ [m
+ ```[m
+[31m-Streamlit UI  ->  FastAPI service  ->  Agent (LlamaIndex)[m
+[31m-                                          |-- document_search tool -> vector index, all four reports (top 5)[m
+[31m-                                          |-- company_search tool  -> one report: top 5 + its cover page[m
+[31m-                                          |-- calculator tool      -> safe arithmetic evaluator[m
+[31m-                                          '-- LLM: Groq, Gemini or Hugging Face, with failover (see Providers)[m
+[32m+[m[32mStreamlit UI (app.py)[m
+[32m+[m[32m      |[m
+[32m+[m[32m      v[m
+[32m+[m[32mFastAPI service (api.py)[m
+[32m+[m[32m      |[m
+[32m+[m[32m      v[m
+[32m+[m[32mAgent (LlamaIndex FunctionAgent, core.py)[m
+[32m+[m[32m  |-- document_search: all four reports, top 5 passages[m
+[32m+[m[32m  |-- company_search:  one report, top 5 passages + its cover page[m
+[32m+[m[32m  |-- calculator:      safe arithmetic evaluator (tools.py)[m
+[32m+[m[32m  '-- LLM: Groq, Gemini or Hugging Face, with failover (see Providers)[m
+ ```[m
+ [m
+ 1. **Ingestion:** each PDF is read page by page with PyMuPDF and stored as one document per page, with the file name, company and page number in its metadata. Pages are split into chunks and embedded locally with BAAI/bge-small-en-v1.5 (GPU when available). The index is stored on disk.[m
+[36m@@ -54,7 +60,9 @@[m [mPython, LlamaIndex, FastAPI, Streamlit, PyMuPDF, Hugging Face sentence embedding[m
+ [m
+ ## Evaluation[m
+ [m
+[31m-Scored with RAGAS on a hand-written set of 4 questions with reference answers.[m
+[32m+[m[32mScored with RAGAS on a hand-written set of 4 questions with reference answers (`eval/testset.py`).[m
+[32m+[m
+[32m+[m[32mWhat `evaluate.py` runs: each question goes through a plain LlamaIndex query engine over the index (top 5 passages), not through the agent, so `company_search`, the cover-page rule and the calculator are not exercised. Groq (openai/gpt-oss-120b) writes the answers and is also the RAGAS judge for faithfulness, answer relevancy and context precision; the local bge-small embeddings are used for answer relevancy. As written, the script loads the embedding model on CUDA and overwrites `eval/results.md`.[m
+ [m
+ | Metric | Result | Runs |[m
+ |---|---|---|[m
+[36m@@ -77,7 +85,8 @@[m [mThese numbers come from a small sample and should be read as a smoke test, not a[m
+ [m
+ - Answers are independent: the agent has no memory of earlier questions, so follow-ups need to repeat the context.[m
+ - Company-detail questions such as the ABN are reliable because `company_search` always includes the report's cover page, not because similarity search finds the cover on its own.[m
+[31m-- Comparison questions across all four companies use far more tokens (about 25,000 in) than single-company questions (about 4,000 to 6,000), so the demo's daily limit covers fewer of them.[m
+[32m+[m[32m- Comparison questions across all four companies use far more tokens (about 25,500 prompt tokens) than single-company questions (about 3,500 to 6,000), so the demo's daily limit covers fewer of them.[m
+[32m+[m[32m- The daily token counter is the ledger file `ledger/usage.jsonl` inside the container. The Space has no persistent storage configured, so a Space restart resets the counter (and the `/usage` totals).[m
+ - Figures come from retrieved report text and should be checked against the source report. Retrieval can return a nearby but wrong passage, which is why the UI shows the agent's steps and source passages.[m
+ - The "Sources" panel runs a separate retrieval for the same question, so it shows relevant context but not necessarily the exact passages the agent used.[m
+ - The evaluation set is small (4 questions), so the RAGAS results are a smoke test, not a benchmark.[m
+[36m@@ -86,14 +95,60 @@[m [mThese numbers come from a small sample and should be read as a smoke test, not a[m
+ [m
+ ## Run locally[m
+ [m
+[32m+[m[32m1. Create and activate a virtual environment:[m
+[32m+[m[32m   ```[m
+[32m+[m[32m   python -m venv venv[m
+[32m+[m[32m   venv\Scripts\activate          # Windows[m
+[32m+[m[32m   source venv/bin/activate       # macOS / Linux[m
+[32m+[m[32m   ```[m
+[32m+[m[32m2. Install the dependencies:[m
+[32m+[m[32m   ```[m
+[32m+[m[32m   pip install -r requirements.txt[m
+[32m+[m[32m   ```[m
+[32m+[m[32m3. Put the reports in a `data/` folder. They are the companies' public 2026 annual reports, saved under these exact file names (the company search and the manifest look them up by name):[m
+[32m+[m[32m   - `260818_bhpannualreport2026.pdf`[m
+[32m+[m[32m   - `CBA-2026-Annual-Report.pdf`[m
+[32m+[m[32m   - `telstra-financial-results-and-annual-report-for-the-year-ended-30-jun-2026.pdf`[m
+[32m+[m[32m   - `woolworths-2026-annual-report.pdf`[m
+[32m+[m[32m4. Create a `.env` file with the API key for each provider you want to use (`GROQ_API_KEY`, `GEMINI_API_KEY`, `HF_TOKEN`). Optional: `PROVIDERS`, `HF_MODEL`, `MAX_TOKENS_PER_QUESTION`, `DAILY_TOKEN_LIMIT`.[m
+[32m+[m[32m5. Build the index (one document per page, written to `storage/`):[m
+[32m+[m[32m   ```[m
+[32m+[m[32m   python ingest.py[m
+[32m+[m[32m   ```[m
+[32m+[m[32m6. Build the report list for the Knowledge base panel (`storage/documents.json`, read by `GET /documents`):[m
+[32m+[m[32m   ```[m
+[32m+[m[32m   python make_manifest.py[m
+[32m+[m[32m   ```[m
+[32m+[m[32m7. Start the API:[m
+[32m+[m[32m   ```[m
+[32m+[m[32m   uvicorn api:app --port 8001[m
+[32m+[m[32m   ```[m
+[32m+[m[32m8. In a second terminal, start the UI:[m
+[32m+[m[32m   ```[m
+[32m+[m[32m   streamlit run app.py[m
+[32m+[m[32m   ```[m
+[32m+[m[32m9. Run the tests and the linter:[m
+[32m+[m[32m   ```[m
+[32m+[m[32m   pip install pytest ruff[m
+[32m+[m[32m   pytest[m
+[32m+[m[32m   ruff check . --select E9,F63,F7,F82[m
+[32m+[m[32m   ```[m
+[32m+[m
+[32m+[m[32m## Run with Docker[m
+[32m+[m
+[32m+[m[32mThe image runs both services: `start.sh` starts the API on port 8001 inside the container, waits for `/health`, then starts Streamlit on port 7860. The index is not built in the image: the prebuilt `storage/` folder (including `documents.json`) is copied in, so run steps 5 and 6 above first. The embedding model is downloaded at build time.[m
+[32m+[m
+ ```[m
+[31m-pip install -r requirements.txt[m
+[31m-python ingest.py[m
+[31m-uvicorn api:app --port 8001[m
+[31m-streamlit run app.py[m
+[32m+[m[32mdocker build -t annual-report-copilot .[m
+[32m+[m[32mdocker run -p 7860:7860 \[m
+[32m+[m[32m  -e HF_TOKEN=... -e GEMINI_API_KEY=... \[m
+[32m+[m[32m  -e PROVIDERS=HuggingFace,Gemini \[m
+[32m+[m[32m  annual-report-copilot[m
+ ```[m
+ [m
+[31m-Create a `.env` file with the API keys for the providers you want to use (`GROQ_API_KEY`, `GEMINI_API_KEY`, `HF_TOKEN`), optionally set `PROVIDERS`, and place the report PDFs in a `data/` folder.[m
+[32m+[m[32m(The line breaks use bash syntax; in PowerShell use a backtick instead of `\`.)[m
+[32m+[m
+[32m+[m[32mOpen http://localhost:7860. Pass the key for each provider listed in `PROVIDERS` (`GROQ_API_KEY`, `GEMINI_API_KEY`, `HF_TOKEN`); `.env` is not copied into the image. Add `-p 8001:8001` to reach the API directly.[m
+ [m
+ ## CI[m
+ [m
+[36m@@ -105,12 +160,15 @@[m [mEvery LLM call made through the copilot is recorded in a local ledger, and each[m
+ [m
+ - **Ledger (`llm/ledger.py`, `llm/capture.py`):** one JSON line per question with the provider, model, prompt tokens and completion tokens. Usage is read from LlamaIndex instrumentation events and the provider's own usage fields (OpenAI-style, Groq and Gemini, including Gemini thinking tokens). A rough length-based estimate is used only if a provider reports nothing. Totals by model are available at `GET /usage`.[m
+ - **Budget (`llm/budget.py`):** each question has a token cap (`MAX_TOKENS_PER_QUESTION`, default 30,000). If the cap is passed, the agent run is cancelled and the API returns HTTP 429. A budget error does not fall back to the other provider.[m
+[31m-- **Measured:** a typical question ("Telstra total income FY2026") used about 4,300 tokens across 3 LLM calls (about 3,970 prompt and 330 completion).[m
+[32m+[m[32m- **Daily limit:** `DAILY_TOKEN_LIMIT` (0 = off) caps the total for the current UTC day. Once the ledger reaches it, new questions get HTTP 429 before any LLM call. The UI shows progress from `GET /usage/today`.[m
+[32m+[m[32m- **Measured (Hugging Face provider, current index):** single-company questions use about 3,500 to 6,000 prompt tokens and 250 to 600 completion tokens. One four-company comparison used about 25,500 prompt tokens.[m
+ - **Limit:** the cap is checked between agent steps, so it is a soft cap. With the cap set to 1,000, one question still used about 3,800 tokens before it was stopped. It protects against runaway tool loops, not against a single large call. A tighter version would estimate each call's size before sending it.[m
+[31m-- **Tested:** unit tests cover the ledger and budget logic and run in CI. The live counting and cancellation were checked by hand against Groq. Gemini was tested for connectivity only, not for token counting.[m
+[32m+[m[32m- **Tested:** unit tests cover the ledger and budget logic and run in CI. Live counting and cancellation were checked by hand against Groq, and token counting was also confirmed on the live Hugging Face Space (usage bar and ledger). Gemini token counting is still only lightly tested.[m
+ [m
+ ## Roadmap[m
+ [m
+ 1. Docker image publish to GitHub Container Registry[m
+ 2. A self-hosted AWS EC2 instance[m
+ 3. Larger evaluation set, cross-company retrieval and reranking[m
+[32m+[m
+[32m+[m[32mLicense: MIT[m
