@@ -1,6 +1,7 @@
 import html
 import os
 import time
+import uuid
 
 import requests
 import streamlit as st
@@ -10,8 +11,12 @@ from ui_helpers import (
     company_label,
     describe_tool_call,
     escape_dollars,
+    delete_chat,
+    find_chat,
     friendly_error,
+    new_chat,
     normalize_spaces,
+    save_chat,
     stream_words,
 )
 
@@ -151,16 +156,19 @@ INTRO_HTML = (
 # API calls (failures are never cached, never shown raw)
 # --------------------------------------------------------------------------- #
 @st.cache_data(ttl=600, show_spinner=False)
-def _get_json_cached(path, ttl_bucket):
+def _get_json_cached(path, ttl_bucket, nonce=0):
     resp = requests.get(f"{API_URL}{path}", timeout=5)
     resp.raise_for_status()
     return resp.json()
 
 
-def get_json(path, ttl=600):
-    """GET an API path; returns None on any failure (exceptions are not cached)."""
+def get_json(path, ttl=600, nonce=0):
+    """GET an API path; returns None on any failure (exceptions are not cached).
+
+    A new `nonce` forces a fresh request inside the same ttl window.
+    """
     try:
-        return _get_json_cached(path, int(time.time() // ttl))
+        return _get_json_cached(path, int(time.time() // ttl), nonce)
     except Exception:
         return None
 
@@ -184,8 +192,8 @@ def api_health():
     return True, [str(p) for p in providers]
 
 
-def usage_today():
-    data = get_json("/usage/today", ttl=10)
+def usage_today(nonce=0):
+    data = get_json("/usage/today", ttl=10, nonce=nonce)
     if not isinstance(data, dict):
         return None
     used, limit = data.get("used"), data.get("limit")
@@ -360,22 +368,62 @@ def knowledge_base(docs, compact=False, key_prefix="kb"):
 # --------------------------------------------------------------------------- #
 st.html(CSS)
 
-if "history" not in st.session_state:
-    st.session_state.history = []
+def _new_id():
+    return uuid.uuid4().hex[:8]
+
+
+# Chats live in session_state only: nothing is stored on the server or on disk.
+if "chats" not in st.session_state:
+    st.session_state.chats = []          # saved chats, most recent first (max 20)
+    st.session_state.current = new_chat(_new_id())
+    st.session_state.usage_nonce = 0     # bumped after each answer to refresh usage
 first_visit = not st.session_state.get("intro_shown", False)
 if first_visit:
     st.html(INTRO_HTML)
     st.session_state.intro_shown = True
 
-history = st.session_state.history
+
+def start_new_chat():
+    st.session_state.chats = save_chat(st.session_state.chats, st.session_state.current)
+    st.session_state.current = new_chat(_new_id())
+
+
+def open_chat(chat_id):
+    st.session_state.chats = save_chat(st.session_state.chats, st.session_state.current)
+    chat = find_chat(st.session_state.chats, chat_id)
+    if chat is not None:
+        st.session_state.current = chat
+
+
+def remove_chat(chat_id):
+    st.session_state.chats = delete_chat(st.session_state.chats, chat_id)
+    if st.session_state.current["id"] == chat_id:
+        st.session_state.current = new_chat(_new_id())
+
+
+history = st.session_state.current["messages"]
 clicked = None
 docs = fetch_documents()
 
 # Sidebar
 with st.sidebar:
-    if history and st.button("New chat", icon=":material/add:", width="stretch"):
-        st.session_state.history = []
-        st.rerun()
+    st.button("New chat", icon=":material/add:", width="stretch",
+              disabled=not history, on_click=start_new_chat)
+    chats = st.session_state.chats
+    if chats:
+        st.caption("Recent chats")
+        active_id = st.session_state.current["id"]
+        for chat in chats:
+            title_col, del_col = st.columns([6, 1], vertical_alignment="center", gap="small")
+            with title_col:
+                st.button(chat["title"], key=f"chat_{chat['id']}", width="stretch",
+                          type="primary" if chat["id"] == active_id else "tertiary",
+                          on_click=open_chat, args=(chat["id"],), help=chat["title"])
+            with del_col:
+                st.button("", key=f"del_{chat['id']}", icon=":material/close:",
+                          type="tertiary", help="Delete this chat",
+                          on_click=remove_chat, args=(chat["id"],))
+    st.caption("Chats are kept only while this page is open.")
     online, providers = api_health()
     st.subheader("Settings")
     preferred = st.radio(
@@ -384,11 +432,8 @@ with st.sidebar:
     )
     if online and not providers:
         st.caption("No model provider is configured on the server.")
-    usage = usage_today()
-    if usage:
-        used, limit = usage
-        st.caption("Demo usage today")
-        st.progress(min(used / limit, 1.0), text=f"{used:,.0f} / {limit:,.0f} tokens")
+    # Filled at the end of the script, after any new answer is stored.
+    usage_slot = st.empty()
     if history:
         with st.expander("Knowledge base", icon=":material/library_books:"):
             clicked = knowledge_base(docs, compact=True, key_prefix="kb_side") or clicked
@@ -404,9 +449,8 @@ if history:
     with left:
         render_header()
     with right:
-        if st.button("New chat", key="new_chat_main", icon=":material/add:", type="tertiary"):
-            st.session_state.history = []
-            st.rerun()
+        st.button("New chat", key="new_chat_main", icon=":material/add:", type="tertiary",
+                  on_click=start_new_chat)
 else:
     render_header(after_intro=first_visit)
     st.html('<p class="arc-pitch">Ask questions about four 2026 Australian annual reports. '
@@ -423,12 +467,23 @@ for item in history:
         if item["r"] is None and item["error"] is None:
             with st.spinner("Searching the reports..."):
                 item["r"], item["error"] = ask_api(item["q"], preferred)
+            st.session_state.usage_nonce += 1  # tokens were just spent: refetch usage
         render_answer(item, stream=not item["streamed"])
         item["streamed"] = True
 
 st.caption(f"Research and demonstration only. Not financial advice. · [Source on GitHub]({REPO_URL})")
 
+# Usage bar last, so it already includes the answer produced in this run.
+usage = usage_today(st.session_state.usage_nonce)
+if usage:
+    used, limit = usage
+    with usage_slot.container():
+        st.caption("Demo usage today")
+        st.progress(min(used / limit, 1.0), text=f"{used:,.0f} / {limit:,.0f} tokens")
+
 question = st.chat_input("Ask about the annual reports...") or clicked
 if question and question.strip():
     history.append({"q": question.strip(), "r": None, "error": None, "streamed": False})
+    # Saved straight away so it shows (highlighted) under Recent chats.
+    st.session_state.chats = save_chat(st.session_state.chats, st.session_state.current)
     st.rerun()

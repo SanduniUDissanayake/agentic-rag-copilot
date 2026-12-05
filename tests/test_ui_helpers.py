@@ -1,11 +1,18 @@
 import pytest
 
 from ui_helpers import (
+    MAX_CHATS,
+    NEW_CHAT_TITLE,
+    chat_title,
     company_label,
+    delete_chat,
     describe_tool_call,
     escape_dollars,
+    find_chat,
     friendly_error,
+    new_chat,
     normalize_spaces,
+    save_chat,
     stream_words,
 )
 
@@ -132,3 +139,78 @@ def test_escape_dollars_every_dollar_is_singly_escaped():
     assert len(matches) == 5
     # every '$' is preceded by exactly one backslash
     assert all(m.group(1) == "\\" for m in matches)
+
+
+# ---- Recent chats -----------------------------------------------------------
+
+def _chat(chat_id, *questions):
+    c = new_chat(chat_id)
+    c["messages"] = [{"q": q, "r": None, "error": None, "streamed": True} for q in questions]
+    return c
+
+
+def test_chat_title_short_question_unchanged():
+    assert chat_title("What is Woolworths Group's ABN?") == "What is Woolworths Group's ABN?"
+
+
+def test_chat_title_truncates_to_40_chars():
+    title = chat_title("What was BHP's copper capital expenditure in FY2026 compared with FY2025?")
+    assert len(title) == 40
+    assert title.endswith("…")
+    assert title.startswith("What was BHP's copper capital")
+
+
+def test_chat_title_exactly_40_chars_kept():
+    q = "x" * 40
+    assert chat_title(q) == q
+
+
+def test_chat_title_collapses_whitespace_and_empty():
+    assert chat_title("  Telstra\n\n income  ") == "Telstra income"
+    assert chat_title("") == NEW_CHAT_TITLE
+    assert chat_title(None) == NEW_CHAT_TITLE
+
+
+def test_save_chat_titles_from_first_question_and_puts_it_first():
+    chats = save_chat([], _chat("a", "First question about BHP", "follow-up"))
+    chats = save_chat(chats, _chat("b", "Second chat"))
+    assert [c["id"] for c in chats] == ["b", "a"]
+    assert chats[1]["title"] == "First question about BHP"
+
+
+def test_save_chat_no_duplicates_and_moves_to_front():
+    a, b = _chat("a", "qa"), _chat("b", "qb")
+    chats = save_chat(save_chat([], a), b)
+    chats = save_chat(chats, a)
+    assert [c["id"] for c in chats] == ["a", "b"]
+
+
+def test_save_chat_skips_empty_chat():
+    assert save_chat([], new_chat("empty")) == []
+
+
+def test_save_chat_keeps_at_most_20():
+    chats = []
+    for i in range(25):
+        chats = save_chat(chats, _chat(f"c{i}", f"question {i}"))
+    assert len(chats) == MAX_CHATS == 20
+    assert chats[0]["id"] == "c24"          # newest first
+    assert find_chat(chats, "c4") is None   # oldest five dropped
+    assert find_chat(chats, "c5") is not None
+
+
+def test_delete_chat():
+    chats = [_chat("a", "qa"), _chat("b", "qb"), _chat("c", "qc")]
+    assert [c["id"] for c in delete_chat(chats, "b")] == ["a", "c"]
+    assert delete_chat(chats, "missing") == chats
+
+
+def test_switching_chats_loads_messages_and_keeps_current():
+    # current chat "a" is saved, then "b" is opened (same flow as app.open_chat)
+    a, b = _chat("a", "Telstra income?"), _chat("b", "Woolworths ABN?")
+    chats = save_chat([], b)
+    chats = save_chat(chats, a)              # saving current before switching
+    current = find_chat(chats, "b")
+    assert current["messages"][0]["q"] == "Woolworths ABN?"
+    assert find_chat(chats, "a")["messages"][0]["q"] == "Telstra income?"
+    assert find_chat(chats, "nope") is None

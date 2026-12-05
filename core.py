@@ -19,11 +19,15 @@ from llm.budget import Budget, BudgetExceeded, estimate_tokens
 from llm.capture import track
 from llm.ledger import record, tokens_today
 from llm.providers import (
+    LLM_CONTEXT_WINDOW,
     configured_providers,
     failover_order,
     provider_list,
     run_failover,
 )
+from llm.cover_retriever import CoverAwareRetriever
+from llm.retrieval import find_cover_node
+from llama_index.core.query_engine import RetrieverQueryEngine
 from llama_index.core.vector_stores import MetadataFilter, MetadataFilters
 
 COMPANY_FILES = {
@@ -42,11 +46,13 @@ MODELS = {
     "HuggingFace": os.getenv("HF_MODEL", "openai/gpt-oss-120b"),
 }
 HF_API_BASE = "https://router.huggingface.co/v1"
-# OpenAILike defaults to a 3,900-token window, which would force extra
-# refine calls in the query engine; override if HF_MODEL has a smaller one.
-HF_CONTEXT_WINDOW = int(os.getenv("HF_CONTEXT_WINDOW", "32768"))
+# GoogleGenAI fetches model metadata over the network in __init__ unless both
+# context_window and max_tokens are given; this caps Gemini's output tokens.
+GEMINI_MAX_OUTPUT_TOKENS = 8192
 LLM_TIMEOUT_S = 45
+COMPANY_TOP_K = 5  # per-page chunks are short; 3 missed BHP's copper capex (rank 4)
 _index = None
+_covers = {}
 
 
 def get_index():
@@ -67,6 +73,8 @@ def get_llm(provider: str):
             api_key=os.getenv("GROQ_API_KEY"),
             timeout=float(LLM_TIMEOUT_S),
             max_retries=1,
+            # explicit: llama-index's 3,900 default splits retrieval over refine calls
+            context_window=LLM_CONTEXT_WINDOW,
         )
     if provider == "HuggingFace":
         # HF Inference Providers router: OpenAI-compatible chat completions.
@@ -76,7 +84,8 @@ def get_llm(provider: str):
             api_key=os.getenv("HF_TOKEN"),
             is_chat_model=True,
             is_function_calling_model=True,
-            context_window=HF_CONTEXT_WINDOW,
+            # explicit: llama-index's 3,900 default splits retrieval over refine calls
+            context_window=LLM_CONTEXT_WINDOW,
             timeout=float(LLM_TIMEOUT_S),
             max_retries=1,
         )
@@ -87,7 +96,24 @@ def get_llm(provider: str):
         api_key=os.getenv("GEMINI_API_KEY"),
         http_options=genai_types.HttpOptions(timeout=LLM_TIMEOUT_S * 1000),
         max_retries=2,
+        # explicit window (no 3,900/metadata fallback); with max_tokens, no init network call
+        context_window=LLM_CONTEXT_WINDOW,
+        max_tokens=GEMINI_MAX_OUTPUT_TOKENS,
     )
+
+
+
+def cover_node(file_name):
+    """Cached page-1 chunk of a report (None if the index has no page labels)."""
+    if file_name not in _covers:
+        _covers[file_name] = find_cover_node(get_index().docstore.docs.values(), file_name)
+    return _covers[file_name]
+
+
+def company_retriever(index, file_name, top_k=COMPANY_TOP_K):
+    filters = MetadataFilters(filters=[MetadataFilter(key="file_name", value=file_name)])
+    base = index.as_retriever(similarity_top_k=top_k, filters=filters)
+    return CoverAwareRetriever(base, cover_node(file_name))
 
 
 def build_agent(provider: str):
@@ -106,10 +132,8 @@ def build_agent(provider: str):
         key = next((k for k in COMPANY_FILES if k.lower() == company.strip().lower()), None)
         if key is None:
             return "Unknown company. Choose from: " + ", ".join(COMPANY_FILES)
-        filters = MetadataFilters(
-            filters=[MetadataFilter(key="file_name", value=COMPANY_FILES[key])]
-        )
-        engine = index.as_query_engine(llm=llm, similarity_top_k=3, filters=filters)
+        retriever = company_retriever(index, COMPANY_FILES[key])
+        engine = RetrieverQueryEngine.from_args(retriever=retriever, llm=llm)
         return str(engine.query(question))
 
     company_tool = FunctionTool.from_defaults(fn=company_search, name="company_search")

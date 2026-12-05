@@ -75,6 +75,45 @@ def stream_words(text):
         yield match.group(0)
 
 
+# ---- Recent chats (kept in st.session_state only) ---------------------------
+MAX_CHATS = 20
+TITLE_LIMIT = 40
+NEW_CHAT_TITLE = "New chat"
+
+
+def chat_title(question, limit=TITLE_LIMIT):
+    """First question as a one-line title of at most `limit` characters."""
+    text = " ".join(str(question or "").split())
+    if not text:
+        return NEW_CHAT_TITLE
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def new_chat(chat_id):
+    return {"id": chat_id, "title": NEW_CHAT_TITLE, "messages": []}
+
+
+def save_chat(chats, chat, max_chats=MAX_CHATS):
+    """Put `chat` first in the list (no duplicates), titled from its first
+    question; empty chats are not kept. Returns the new list, at most
+    `max_chats` long (oldest dropped)."""
+    rest = [c for c in chats if c["id"] != chat["id"]]
+    if not chat["messages"]:
+        return rest[:max_chats]
+    chat["title"] = chat_title(chat["messages"][0].get("q"))
+    return ([chat] + rest)[:max_chats]
+
+
+def delete_chat(chats, chat_id):
+    return [c for c in chats if c["id"] != chat_id]
+
+
+def find_chat(chats, chat_id):
+    return next((c for c in chats if c["id"] == chat_id), None)
+
+
 def describe_tool_call(name, args):
     """Readable (label, details) for a tool call from the API trace.
 

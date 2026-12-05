@@ -12,6 +12,12 @@ PROVIDER_KEYS = {
 }
 DEFAULT_PROVIDERS = "Groq,Gemini"
 
+# Explicit window for every provider: llama-index falls back to 3,900 tokens,
+# which makes the query engine split retrieved chunks over several refine calls
+# (an early "not found" answer can then stick). 32k is conservative for all
+# three providers' models.
+LLM_CONTEXT_WINDOW = 32000
+
 
 def _env(env):
     return os.environ if env is None else env

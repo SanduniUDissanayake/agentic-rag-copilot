@@ -12,6 +12,7 @@ api.upload_folder(
         ".env",
         "*/.env",
         "data/*",
+        "storage_backup/*",
         "ledger/*",
         "eval/*",
         "tests/*",
