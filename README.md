@@ -1,29 +1,56 @@
 # Annual Report Copilot
 
+**Live demo:** [huggingface.co/spaces/LiuYi15/annual-report-copilot](https://huggingface.co/spaces/LiuYi15/annual-report-copilot). The demo has a daily token limit, so it may stop answering until the next day.
+
 [![CI/CD](https://github.com/SanduniUDissanayake/agentic-rag-copilot/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/SanduniUDissanayake/agentic-rag-copilot/actions)
 
 An AI agent that answers questions about real company annual reports. It searches the documents for facts and uses a calculator tool for arithmetic, so numbers are computed rather than guessed.
 
 The knowledge base is four 2026 annual reports (BHP, Commonwealth Bank, Telstra and Woolworths), about 775 pages across mining, banking, telecommunications and retail.
 
+## Screenshots
+
+![Home screen with the knowledge base cards and example questions](docs/home.png)
+
+![An answer with provider, response time and token chips, the agent steps and source passages](docs/answer.png)
+
+![Knowledge base panel listing the four annual reports](docs/knowledge-base.png)
+
 ## How it works
 
 ```
 Streamlit UI  ->  FastAPI service  ->  Agent (LlamaIndex)
-                                          |-- document_search tool -> vector index of the reports
+                                          |-- document_search tool -> vector index, all four reports (top 5)
+                                          |-- company_search tool  -> one report: top 5 + its cover page
                                           |-- calculator tool      -> safe arithmetic evaluator
-                                          '-- LLM: Groq, with automatic fallback to Gemini
+                                          '-- LLM: Groq, Gemini or Hugging Face, with failover (see Providers)
 ```
 
-1. **Ingestion:** PDFs are read with PyMuPDF, split into chunks and embedded locally with BAAI/bge-small-en-v1.5 (GPU when available). The index is stored on disk.
-2. **Agent:** for each question the agent decides whether to search the reports, run a calculation, or both.
-3. **Provider fallback:** if the preferred LLM provider fails or is rate limited, the request is retried on the other one.
-4. **API:** a FastAPI service exposes `POST /query` (answer, provider used, tool calls, source passages) and `GET /health`, with typed request and response schemas and auto-generated docs at `/docs`.
-5. **Frontend:** a Streamlit chat app calls the API and shows the agent trace and retrieved passages next to each answer.
+1. **Ingestion:** each PDF is read page by page with PyMuPDF and stored as one document per page, with the file name, company and page number in its metadata. Pages are split into chunks and embedded locally with BAAI/bge-small-en-v1.5 (GPU when available). The index is stored on disk.
+2. **Agent:** for each question the agent decides whether to search all reports, search one company's report, run a calculation, or a combination.
+3. **Company search:** `company_search` returns the top 5 passages from one report and always adds that report's cover page (deduplicated). Company details such as the ABN often appear only on the cover, which rarely wins on similarity alone.
+4. **Provider failover:** if a provider fails or is rate limited, the request moves to the next configured provider (see [Providers](#providers)).
+5. **API:** a FastAPI service with typed request and response schemas and auto-generated docs at `/docs`:
+   - `POST /query`: answer, provider used, tool calls, source passages (with page numbers), token usage and response time
+   - `GET /health`: status and the providers configured on the server
+   - `GET /documents`: the reports in the knowledge base (company, sector, page count, topics)
+   - `GET /usage/today`: tokens used today and the daily limit
+   - `GET /usage`: token totals by agent and model
+6. **Frontend:** a Streamlit chat app that calls the API. Answers show the provider, response time and tokens used, plus the agent's steps and the source passages with page numbers. A Knowledge base panel lists the four reports with example questions. A recent-chats sidebar lets you switch between conversations; chats are kept only while the page is open.
+
+## Providers
+
+Three LLM providers are supported:
+
+- **Groq** (openai/gpt-oss-120b)
+- **Google Gemini**
+- **Hugging Face Inference Providers** (OpenAI-compatible router; model set by `HF_MODEL`, default openai/gpt-oss-120b)
+
+The failover order is set by the `PROVIDERS` environment variable (comma-separated, default `Groq,Gemini`). The provider chosen in the sidebar goes first, and providers without an API key are skipped. The public Space uses Hugging Face, then Gemini.
 
 ## Stack
 
-Python, LlamaIndex, FastAPI, Streamlit, PyMuPDF, Hugging Face sentence embeddings, Groq (openai/gpt-oss-120b), Google Gemini, RAGAS, pytest, ruff, GitHub Actions.
+Python, LlamaIndex, FastAPI, Streamlit, PyMuPDF, Hugging Face sentence embeddings, Groq (openai/gpt-oss-120b), Google Gemini, Hugging Face Inference Providers, Docker, RAGAS, pytest, ruff, GitHub Actions.
 
 ## Evaluation
 
@@ -34,6 +61,8 @@ Scored with RAGAS on a hand-written set of 4 questions with reference answers.
 | Faithfulness | 1.00 | 3 completed runs |
 | Answer relevancy | 0.92 | 1 completed run |
 | Context precision | 0.75 to 1.00 | 2 completed runs |
+
+These scores were measured on the earlier index, before the switch to one document per page. A re-run on the current index is planned.
 
 These numbers come from a small sample and should be read as a smoke test, not a benchmark. RAGAS uses an LLM as judge, which makes many extra calls. Running it on free tiers exhausted the daily quotas of both Groq and Gemini, so several runs returned partial results. The table only reports metrics that completed. A larger test set and a paid tier or result caching are the next step.
 
@@ -46,22 +75,25 @@ These numbers come from a small sample and should be read as a smoke test, not a
 
 ## Known limitations
 
-- Broad cross-company questions can still favour one report in the general search. A per-company search tool (metadata-filtered) lets the agent query each report separately for comparisons. Reranking would improve this further.
-- Retrieval can return a nearby but wrong passage. In testing, a "registered office" question for BHP returned the New Zealand share registry address instead of the head office, while rewording the question to match the report's own wording returned the correct one. The UI shows tool calls and source passages so this is visible. Reranking and answer-grounding checks are the next step.
-- The "source passages" panel in the UI runs a separate retrieval for the same question, so it shows relevant context but not necessarily the exact passages the agent used.
+- Answers are independent: the agent has no memory of earlier questions, so follow-ups need to repeat the context.
+- Company-detail questions such as the ABN are reliable because `company_search` always includes the report's cover page, not because similarity search finds the cover on its own.
+- Comparison questions across all four companies use far more tokens (about 25,000 in) than single-company questions (about 4,000 to 6,000), so the demo's daily limit covers fewer of them.
+- Figures come from retrieved report text and should be checked against the source report. Retrieval can return a nearby but wrong passage, which is why the UI shows the agent's steps and source passages.
+- The "Sources" panel runs a separate retrieval for the same question, so it shows relevant context but not necessarily the exact passages the agent used.
 - The evaluation set is small (4 questions), so the RAGAS results are a smoke test, not a benchmark.
-- No authentication or rate limiting on the API yet.
-- Dockerfile, image publishing and cloud deployment are not done yet.
+- No authentication on the API; usage is bounded by the per-question and daily token limits.
+- Research and demonstration only. Not financial advice.
+
 ## Run locally
 
 ```
 pip install -r requirements.txt
 python ingest.py
-uvicorn api:app --port 8000
+uvicorn api:app --port 8001
 streamlit run app.py
 ```
 
-Create a `.env` file with `GROQ_API_KEY` and `GEMINI_API_KEY`, and place the report PDFs in a `data/` folder.
+Create a `.env` file with the API keys for the providers you want to use (`GROQ_API_KEY`, `GEMINI_API_KEY`, `HF_TOKEN`), optionally set `PROVIDERS`, and place the report PDFs in a `data/` folder.
 
 ## CI
 
@@ -79,6 +111,6 @@ Every LLM call made through the copilot is recorded in a local ledger, and each 
 
 ## Roadmap
 
-1. Docker image build and publish to GitHub Container Registry
-2. Deployment to a public URL, plus a self-hosted AWS EC2 instance
+1. Docker image publish to GitHub Container Registry
+2. A self-hosted AWS EC2 instance
 3. Larger evaluation set, cross-company retrieval and reranking
