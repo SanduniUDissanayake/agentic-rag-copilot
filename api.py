@@ -1,11 +1,15 @@
+import json
 from contextlib import asynccontextmanager
-from typing import Literal
+from pathlib import Path
+from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 import core
 from llm.budget import BudgetExceeded
+
+DOCUMENTS_PATH = Path("storage") / "documents.json"
 
 
 @asynccontextmanager
@@ -36,6 +40,13 @@ class Source(BaseModel):
     file: str
     score: float
     text: str
+    page: Optional[str] = None
+
+
+class Usage(BaseModel):
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
 
 
 class QueryResponse(BaseModel):
@@ -44,6 +55,8 @@ class QueryResponse(BaseModel):
     fallback_used: bool
     tool_calls: list[ToolCall]
     sources: list[Source]
+    usage: Optional[Usage] = None
+    latency_s: Optional[float] = None
 
 
 @app.get("/health")
@@ -67,3 +80,16 @@ async def query(req: QueryRequest):
 def usage():
     from llm.ledger import summarize
     return summarize()
+
+
+@app.get("/usage/today")
+def usage_today():
+    from llm.ledger import tokens_today
+    return {"used": tokens_today(), "limit": core.DAILY_TOKEN_LIMIT}
+
+
+@app.get("/documents")
+def documents():
+    if not DOCUMENTS_PATH.exists():
+        return []
+    return json.loads(DOCUMENTS_PATH.read_text(encoding="utf-8"))

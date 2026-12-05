@@ -1,0 +1,21 @@
+[theme]
+base = "dark"
+primaryColor = "#7C8CFF"
+backgroundColor = "#0E1117"
+secondaryBackgroundColor = "#171B26"
+textColor = "#E6E8EF"
+linkColor = "#9AA6FF"
+borderColor = "#2A3040"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap, sans-serif"
+codeFont = "monospace"
+baseRadius = "0.75rem"
+showSidebarBorder = false
+
+[client]
+# Hide deploy/rerun/dev menu items for visitors.
+toolbarMode = "minimal"
+# Never show exception messages or tracebacks in the browser.
+showErrorDetails = "none"
+
+[browser]
+gatherUsageStats = false

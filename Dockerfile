@@ -29,8 +29,9 @@ RUN HF_HUB_OFFLINE=1 python -c "from llama_index.embeddings.huggingface import H
 ENV HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1
 
-COPY --chown=user core.py api.py app.py tools.py start.sh ./
+COPY --chown=user core.py api.py app.py tools.py ui_assets.py ui_helpers.py start.sh ./
 COPY --chown=user llm/ ./llm/
+COPY --chown=user .streamlit/ ./.streamlit/
 COPY --chown=user storage/ ./storage/
 
 # Guard against CRLF if the script was checked out on Windows

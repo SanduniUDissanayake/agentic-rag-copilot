@@ -1,4 +1,5 @@
 import os
+import time
 
 import torch
 from dotenv import load_dotenv
@@ -94,7 +95,12 @@ def build_agent(provider: str):
             "questions about the reports. For questions that compare or involve several "
             "companies, call company_search once per company. Use calculator for any "
             "arithmetic on retrieved numbers. Never do math in your head. Say which "
-            "company each figure is from."
+            "company each figure is from. "
+            "Format answers in clear Markdown. Lead with the direct answer in one "
+            "sentence. Only add bullets for extra detail that is not already in that "
+            "sentence. Use short bullet points or a small table for comparisons. Always state the "
+            "units and the company for each figure. If the reports do not contain the "
+            "answer, say so plainly. No preamble."
         ),
     )
 
@@ -123,6 +129,22 @@ async def run_agent(agent, question: str, counter=None, budget=None):
     return str(response), calls
 
 
+PAGE_KEYS = ("page_label", "page_number", "page", "source")
+
+
+def _page_of(metadata: dict):
+    """Page number from node metadata, if the ingest stored one (else None).
+
+    The current index only stores file_name, so this is None until the
+    reports are re-ingested with a page-aware reader.
+    """
+    for key in PAGE_KEYS:
+        value = metadata.get(key)
+        if value not in (None, ""):
+            return str(value)
+    return None
+
+
 def get_sources(question: str, k: int = 3):
     nodes = get_index().as_retriever(similarity_top_k=k).retrieve(question)
     return [
@@ -130,6 +152,7 @@ def get_sources(question: str, k: int = 3):
             "file": n.metadata.get("file_name", "unknown"),
             "score": float(n.score or 0.0),
             "text": n.text[:400] + "...",
+            "page": _page_of(n.metadata),
         }
         for n in nodes
     ]
@@ -146,8 +169,10 @@ async def answer(question: str, preferred: str = "Groq") -> dict:
         print(f"[copilot] {run_id} trying {provider}", flush=True)
         with track() as counter:
             try:
+                started = time.perf_counter()
                 agent = build_agent(provider)
                 text, calls = await run_agent(agent, question, counter, budget)
+                latency_s = round(time.perf_counter() - started, 2)
                 prompt_t = counter["prompt"]
                 completion_t = counter["completion"]
                 if prompt_t + completion_t == 0:
@@ -162,6 +187,12 @@ async def answer(question: str, preferred: str = "Groq") -> dict:
                     "fallback_used": provider != order[0],
                     "tool_calls": calls,
                     "sources": get_sources(question),
+                    "usage": {
+                        "prompt_tokens": prompt_t,
+                        "completion_tokens": completion_t,
+                        "total_tokens": prompt_t + completion_t,
+                    },
+                    "latency_s": latency_s,
                 }
             except BudgetExceeded as e:
                 print(f"[copilot] {run_id} {provider} budget exceeded: {e}", flush=True)
