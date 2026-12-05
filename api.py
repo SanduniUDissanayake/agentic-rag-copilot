@@ -28,7 +28,7 @@ app = FastAPI(
 
 class QueryRequest(BaseModel):
     question: str
-    provider: Literal["Groq", "Gemini"] = "Groq"
+    provider: Literal["Groq", "Gemini", "HuggingFace"] = "Groq"
 
 
 class ToolCall(BaseModel):
@@ -61,7 +61,7 @@ class QueryResponse(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "providers": core.available_providers()}
 
 
 @app.post("/query", response_model=QueryResponse)

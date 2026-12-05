@@ -39,6 +39,16 @@ def friendly_error(status_code, detail=None):
     return "Something went wrong while answering. Please try again."
 
 
+# Narrow/no-break/thin spaces that some models (e.g. gpt-oss) put between
+# numbers and units; in Inter they render almost invisibly ("$23,405 million").
+_SPECIAL_SPACES = re.compile("[     ]")
+
+
+def normalize_spaces(text):
+    """Turn special spaces into normal ones and non-breaking hyphens into '-'."""
+    return _SPECIAL_SPACES.sub(" ", str(text or "")).replace("‑", "-")
+
+
 def escape_dollars(text):
     """Make every '$' literal for Streamlit Markdown (no KaTeX math).
 

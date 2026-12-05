@@ -11,6 +11,7 @@ from ui_helpers import (
     describe_tool_call,
     escape_dollars,
     friendly_error,
+    normalize_spaces,
     stream_words,
 )
 
@@ -34,8 +35,8 @@ FALLBACK_DOCS = [
 
 
 def esc(text):
-    """Stop '$' amounts from being read as LaTeX math by Markdown."""
-    return escape_dollars(text)
+    """Normal spaces, and '$' amounts never read as LaTeX math by Markdown."""
+    return escape_dollars(normalize_spaces(text))
 
 
 def h(text):
@@ -60,7 +61,7 @@ CSS = """
 /* Header */
 .arc-header { display: flex; align-items: center; gap: .7rem; margin: .2rem 0 .3rem; }
 .arc-header svg { width: 36px; height: 36px; flex: none; }
-.arc-header .arc-title { font-size: 1.35rem; font-weight: 700; letter-spacing: -.01em; }
+.arc-header .arc-title { font-size: 1.35rem; font-weight: 700; }
 .arc-pitch { color: #A3A9BA; margin: 0 0 1.1rem; font-size: .98rem; }
 .arc-after-intro { animation: arcHeaderIn .6s ease 2.0s both; }
 @keyframes arcHeaderIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
@@ -75,14 +76,22 @@ CSS = """
 .arc-chip-accent { background: rgba(124,140,255,.14); color: #B8C0FF; border-color: rgba(124,140,255,.35); }
 .arc-chip-warn { background: rgba(255,184,77,.12); color: #FFCF85; border-color: rgba(255,184,77,.35); }
 
-/* Chat bubbles: user on the right, tinted */
+/* Chat bubbles: user on the right, tinted. Custom :material/ avatars all get
+   data-testid="stChatMessageAvatarCustom", so select on the content's
+   aria-label ("Chat message from user" / "... assistant") instead. */
 [data-testid="stChatMessage"] { background: transparent; padding: .6rem .2rem; }
-[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+[data-testid="stChatMessage"]:has([aria-label="Chat message from user"]) {
     flex-direction: row-reverse; }
-[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"])
-    [data-testid="stChatMessageContent"] {
+[data-testid="stChatMessageContent"][aria-label="Chat message from user"] {
     background: #1E2433; border: 1px solid #2A3142; border-radius: 1.1rem 1.1rem .3rem 1.1rem;
     padding: .55rem .95rem; max-width: 85%; margin-left: auto; flex: 0 1 auto; }
+
+/* Assistant text: plain spacing and numerals so "$23,405 million" never looks squeezed */
+[data-testid="stChatMessageContent"][aria-label="Chat message from assistant"],
+[data-testid="stChatMessageContent"][aria-label="Chat message from assistant"] :is(p, li, strong, b) {
+    letter-spacing: normal; font-feature-settings: normal; font-variant-numeric: normal; }
+[data-testid="stChatMessageContent"][aria-label="Chat message from assistant"] :is(strong, b) {
+    word-spacing: 0.1em; }
 
 /* Agent trace */
 .arc-step { display: flex; gap: .65rem; padding: .35rem 0; }
@@ -113,7 +122,7 @@ CSS = """
 .arc-intro-mark { display: flex; flex-direction: column; align-items: center; gap: 1rem;
                   animation: arcIntroMove 2.5s cubic-bezier(.65, 0, .35, 1) forwards; }
 .arc-intro-mark svg { width: 104px; height: 104px; filter: drop-shadow(0 12px 32px rgba(109,93,252,.35)); }
-.arc-intro-title { font-size: 2.1rem; font-weight: 700; letter-spacing: -.02em; color: #E6E8EF; }
+.arc-intro-title { font-size: 2.1rem; font-weight: 700; color: #E6E8EF; }
 @keyframes arcIntroMove {
     0%   { opacity: 0; transform: translateY(14px) scale(.92); }
     20%  { opacity: 1; transform: translateY(0) scale(1); }
@@ -161,8 +170,18 @@ def fetch_documents():
     return docs if isinstance(docs, list) and docs else None
 
 
-def api_online():
-    return get_json("/health", ttl=15) is not None
+DEFAULT_PROVIDERS = ["Groq", "Gemini"]
+
+
+def api_health():
+    """(online, providers): providers configured on the API with keys set."""
+    data = get_json("/health", ttl=15)
+    if not isinstance(data, dict):
+        return False, []
+    providers = data.get("providers")
+    if not isinstance(providers, list):
+        providers = []
+    return True, [str(p) for p in providers]
 
 
 def usage_today():
@@ -357,11 +376,14 @@ with st.sidebar:
     if history and st.button("New chat", icon=":material/add:", width="stretch"):
         st.session_state.history = []
         st.rerun()
+    online, providers = api_health()
     st.subheader("Settings")
     preferred = st.radio(
-        "Preferred model provider", ["Groq", "Gemini"],
-        help="If the preferred provider fails, the other one answers instead.",
+        "Preferred model provider", providers or DEFAULT_PROVIDERS,
+        help="If the preferred provider fails, the next configured one answers instead.",
     )
+    if online and not providers:
+        st.caption("No model provider is configured on the server.")
     usage = usage_today()
     if usage:
         used, limit = usage
@@ -370,7 +392,6 @@ with st.sidebar:
     if history:
         with st.expander("Knowledge base", icon=":material/library_books:"):
             clicked = knowledge_base(docs, compact=True, key_prefix="kb_side") or clicked
-    online = api_online()
     st.html(
         f'<div class="arc-status"><span class="arc-dot" style="background:'
         f'{"#3DD68C" if online else "#F2555A"}"></span>'

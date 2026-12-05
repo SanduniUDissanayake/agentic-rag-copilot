@@ -10,6 +10,7 @@ from google.genai import types as genai_types
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.llms.google_genai import GoogleGenAI
 from llama_index.llms.groq import Groq as GroqLLM
+from llama_index.llms.openai_like import OpenAILike
 
 from tools import calculate
 import uuid
@@ -17,6 +18,12 @@ import uuid
 from llm.budget import Budget, BudgetExceeded, estimate_tokens
 from llm.capture import track
 from llm.ledger import record, tokens_today
+from llm.providers import (
+    configured_providers,
+    failover_order,
+    provider_list,
+    run_failover,
+)
 from llama_index.core.vector_stores import MetadataFilter, MetadataFilters
 
 COMPANY_FILES = {
@@ -29,7 +36,15 @@ COMPANY_FILES = {
 load_dotenv()
 MAX_TOKENS_PER_QUESTION = int(os.getenv("MAX_TOKENS_PER_QUESTION", "30000"))
 DAILY_TOKEN_LIMIT = int(os.getenv("DAILY_TOKEN_LIMIT", "0"))  # 0 = disabled
-MODELS = {"Groq": "openai/gpt-oss-120b", "Gemini": "gemini-3.6-flash"}
+MODELS = {
+    "Groq": "openai/gpt-oss-120b",
+    "Gemini": "gemini-3.6-flash",
+    "HuggingFace": os.getenv("HF_MODEL", "openai/gpt-oss-120b"),
+}
+HF_API_BASE = "https://router.huggingface.co/v1"
+# OpenAILike defaults to a 3,900-token window, which would force extra
+# refine calls in the query engine; override if HF_MODEL has a smaller one.
+HF_CONTEXT_WINDOW = int(os.getenv("HF_CONTEXT_WINDOW", "32768"))
 LLM_TIMEOUT_S = 45
 _index = None
 
@@ -50,6 +65,18 @@ def get_llm(provider: str):
         return GroqLLM(
             model=MODELS["Groq"],
             api_key=os.getenv("GROQ_API_KEY"),
+            timeout=float(LLM_TIMEOUT_S),
+            max_retries=1,
+        )
+    if provider == "HuggingFace":
+        # HF Inference Providers router: OpenAI-compatible chat completions.
+        return OpenAILike(
+            model=MODELS["HuggingFace"],
+            api_base=HF_API_BASE,
+            api_key=os.getenv("HF_TOKEN"),
+            is_chat_model=True,
+            is_function_calling_model=True,
+            context_window=HF_CONTEXT_WINDOW,
             timeout=float(LLM_TIMEOUT_S),
             max_retries=1,
         )
@@ -161,46 +188,48 @@ def get_sources(question: str, k: int = 3):
 async def answer(question: str, preferred: str = "Groq") -> dict:
     if DAILY_TOKEN_LIMIT > 0 and tokens_today() >= DAILY_TOKEN_LIMIT:
         raise BudgetExceeded("Daily demo token limit reached. Please try again tomorrow.")
-    order = ["Groq", "Gemini"] if preferred == "Groq" else ["Gemini", "Groq"]
-    errors = []
+    # PROVIDERS sets the failover order; the caller's preferred provider goes first.
+    order = failover_order(preferred, provider_list())
     run_id = uuid.uuid4().hex[:8]
-    for provider in order:
+
+    async def attempt(provider):
         budget = Budget(MAX_TOKENS_PER_QUESTION, name=f"question {run_id}")
-        print(f"[copilot] {run_id} trying {provider}", flush=True)
         with track() as counter:
             try:
                 started = time.perf_counter()
                 agent = build_agent(provider)
                 text, calls = await run_agent(agent, question, counter, budget)
                 latency_s = round(time.perf_counter() - started, 2)
-                prompt_t = counter["prompt"]
-                completion_t = counter["completion"]
-                if prompt_t + completion_t == 0:
-                    # Counter saw nothing: fall back to a rough estimate.
-                    prompt_t = estimate_tokens(question)
-                    completion_t = estimate_tokens(text)
-                record("copilot", provider, MODELS[provider], prompt_t,
-                       completion_t, run_id=run_id)
-                return {
-                    "answer": text,
-                    "provider": provider,
-                    "fallback_used": provider != order[0],
-                    "tool_calls": calls,
-                    "sources": get_sources(question),
-                    "usage": {
-                        "prompt_tokens": prompt_t,
-                        "completion_tokens": completion_t,
-                        "total_tokens": prompt_t + completion_t,
-                    },
-                    "latency_s": latency_s,
-                }
             except BudgetExceeded as e:
                 print(f"[copilot] {run_id} {provider} budget exceeded: {e}", flush=True)
                 record("copilot", provider, MODELS[provider],
                        counter["prompt"], counter["completion"], run_id=run_id)
                 raise
-            except Exception as e:
-                print(f"[copilot] {run_id} {provider} failed: "
-                      f"{type(e).__name__}: {str(e)[:300]}", flush=True)
-                errors.append(f"{provider}: {str(e)[:200]}")
-    raise RuntimeError("All providers failed. " + " | ".join(errors))
+            prompt_t = counter["prompt"]
+            completion_t = counter["completion"]
+            if prompt_t + completion_t == 0:
+                # Counter saw nothing: fall back to a rough estimate.
+                prompt_t = estimate_tokens(question)
+                completion_t = estimate_tokens(text)
+            record("copilot", provider, MODELS[provider], prompt_t,
+                   completion_t, run_id=run_id)
+            return {
+                "answer": text,
+                "provider": provider,
+                "fallback_used": provider != order[0],
+                "tool_calls": calls,
+                "sources": get_sources(question),
+                "usage": {
+                    "prompt_tokens": prompt_t,
+                    "completion_tokens": completion_t,
+                    "total_tokens": prompt_t + completion_t,
+                },
+                "latency_s": latency_s,
+            }
+
+    return await run_failover(order, attempt, run_id=run_id, fatal=(BudgetExceeded,))
+
+
+def available_providers():
+    """Providers from PROVIDERS that have an API key (for /health and the UI)."""
+    return configured_providers()

@@ -5,6 +5,7 @@ from ui_helpers import (
     describe_tool_call,
     escape_dollars,
     friendly_error,
+    normalize_spaces,
     stream_words,
 )
 
@@ -104,6 +105,24 @@ def test_describe_tool_call_unparseable_args():
 ])
 def test_escape_dollars(raw, expected):
     assert escape_dollars(raw) == expected
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("was $23,405 million", "was $23,405 million"),
+    ("FY 2026", "FY 2026"),
+    ("thin space, figure space, hair space", "thin space, figure space, hair space"),
+    ("year‑on‑year", "year-on-year"),
+    ("plain text stays", "plain text stays"),
+    ("", ""),
+])
+def test_normalize_spaces(raw, expected):
+    assert normalize_spaces(raw) == expected
+
+
+def test_normalize_then_escape_bold_first_sentence():
+    raw = "**Telstra's total income was $23,405 million in FY 2026.**"
+    out = escape_dollars(normalize_spaces(raw))
+    assert out == "**Telstra's total income was \\$23,405 million in FY 2026.**"
 
 
 def test_escape_dollars_every_dollar_is_singly_escaped():

@@ -7,6 +7,7 @@ pymupdf
 llama-index
 llama-index-embeddings-huggingface
 llama-index-llms-groq
+llama-index-llms-openai-like
 llama-index-llms-google-genai
 ragas
 datasets
