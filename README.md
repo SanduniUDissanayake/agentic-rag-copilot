@@ -18,19 +18,64 @@ The knowledge base is four 2026 annual reports (BHP, Commonwealth Bank, Telstra 
 
 ## How it works
 
+```mermaid
+flowchart TD
+    visitor(["Visitor"]) --> ui
+
+    subgraph front["User interface and API"]
+        ui["Streamlit chat<br/>app.py"]
+        api["FastAPI service<br/>api.py"]
+        ui -->|"POST /query"| api
+        ui -.->|"GET /documents, /usage/today"| api
+    end
+
+    api --> core
+
+    subgraph agentic["Agent and retrieval"]
+        core["Agent orchestration<br/>core.py"]
+        docs["document_search<br/>all four reports"]
+        comp["company_search<br/>one report, top 5 + cover page"]
+        calc["Safe calculator<br/>tools.py"]
+        core --> docs
+        core --> comp
+        core --> calc
+    end
+
+    subgraph models["LLM providers with failover"]
+        hf["Hugging Face<br/>Inference Providers"]
+        gem["Gemini"]
+        groq["Groq"]
+    end
+    core -->|"order set by PROVIDERS"| models
+
+    subgraph acct["Token accounting"]
+        budget["Per-question budget<br/>llm/budget.py"]
+        ledger["Usage ledger and daily total<br/>llm/ledger.py, llm/capture.py"]
+    end
+    core --> budget
+    core --> ledger
+    api -->|"GET /usage"| ledger
+
+    subgraph kb["Report knowledge base"]
+        pdfs["Annual report PDFs<br/>data/"]
+        ingest["PDF ingestion<br/>ingest.py: one document per page"]
+        index[("Persisted vector index<br/>storage/")]
+        manifest["documents.json<br/>make_manifest.py"]
+        pdfs --> ingest --> index
+        pdfs --> manifest
+    end
+    docs --> index
+    comp --> index
+    core -->|"sources: separate retrieval"| index
+    api -->|"GET /documents"| manifest
+
+    subgraph evalg["Evaluation"]
+        evalpy["RAGAS evaluation<br/>evaluate.py"]
+    end
+    evalpy --> index
 ```
-Streamlit UI (app.py)
-      |
-      v
-FastAPI service (api.py)
-      |
-      v
-Agent (LlamaIndex FunctionAgent, core.py)
-  |-- document_search: all four reports, top 5 passages
-  |-- company_search:  one report, top 5 passages + its cover page
-  |-- calculator:      safe arithmetic evaluator (tools.py)
-  '-- LLM: Groq, Gemini or Hugging Face, with failover (see Providers)
-```
+
+Deployed as a single Docker image (start.sh runs the API and Streamlit), live on a Hugging Face Space.
 
 1. **Ingestion:** each PDF is read page by page with PyMuPDF and stored as one document per page, with the file name, company and page number in its metadata. Pages are split into chunks and embedded locally with BAAI/bge-small-en-v1.5 (GPU when available). The index is stored on disk.
 2. **Agent:** for each question the agent decides whether to search all reports, search one company's report, run a calculation, or a combination.
